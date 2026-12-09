@@ -165,6 +165,31 @@ Regras de validação do `POST /orders`: `userId` e `showId` são UUIDs obrigat�
 
 Regras de validação do `POST /shows`: `name` não pode ser vazio e `capacity` deve ser no mínimo 1.
 
+## Erros da API
+
+Os dois serviços respondem erros no formato [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) (`Content-Type: application/problem+json`). Exemplo, para um `POST /orders` com `quantity` igual a 0:
+
+```json
+{
+  "type": "about:blank",
+  "title": "Requisição inválida",
+  "status": 400,
+  "detail": "Um ou mais campos são inválidos.",
+  "instance": "/orders",
+  "errors": [
+    { "field": "quantity", "message": "deve ser no mínimo 1" }
+  ]
+}
+```
+
+| Situação | Status | `title` |
+|---|---|---|
+| Campos inválidos (validação) | 400 | Requisição inválida (com `errors`) |
+| JSON malformado ou valor em formato incorreto no corpo | 400 | Requisição inválida |
+| Id ou parâmetro em formato inválido (por exemplo, UUID) | 400 | Parâmetro inválido |
+| Pedido ou show inexistente | 404 | Pedido não encontrado / Show não encontrado |
+| Erro inesperado | 500 | Erro interno (com `errorId`, também registrado no log) |
+
 ## Contrato de eventos
 
 Todos os eventos carregam `messageId` (UUID da mensagem, usado para a idempotência do `ticket-service`) e `occurredAt`.
@@ -187,17 +212,26 @@ Campos de cada evento:
 - **Reserva atômica no banco.** O estoque é reduzido com um único `UPDATE ... WHERE available >= :quantity`, sem "ler, conferir e gravar" na aplicação, e uma constraint `CHECK` no banco recusa estoque negativo mesmo se houver um bug no código.
 - **`showId` como chave de `orders.created`.** Todos os pedidos do mesmo show vão para a mesma partição e são processados em ordem. O custo é a possibilidade de uma chave quente num flash sale, tema que será medido nos testes de carga.
 - **Resposta assíncrona (`202`).** O pedido é aceito de imediato e confirmado depois, sem prender o cliente à reserva de estoque.
+- **Outbox no `order-service`.** O pedido e o evento `OrderCreated` são gravados na mesma transação (tabela `outbox_events`), e um relay publica os eventos pendentes no Kafka, marcando-os como publicados. Assim, uma queda entre gravar e publicar não perde evento, e um Kafka fora do ar não impede o pedido de ser aceito (o evento sai quando ele volta). O relay usa `FOR UPDATE SKIP LOCKED`, então várias instâncias não publicam a mesma linha. Os eventos já publicados são removidos depois de 7 dias (`app.outbox.retention-days`), e a métrica `outbox.pending`, em `/actuator/metrics`, mostra o backlog. O `ticket-service` não precisa de outbox: se cair entre gravar a reserva e publicar a resposta, a reentrega da mensagem reenvia a resposta guardada.
 - **Consumer idempotente por `messageId`.** O `ticket-service` grava o `messageId` e o resultado em `processed_messages` na mesma transação da reserva. Se a mesma mensagem chegar de novo, o estoque não muda e a mesma resposta é reenviada, o que também cobre uma queda entre gravar a reserva e publicar a resposta. No `order-service`, só um pedido `PENDING` muda de estado, então respostas repetidas são inofensivas.
+- **Erros no formato RFC 9457.** Os dois serviços respondem erros como `application/problem+json`, com a lista de campos inválidos nos erros de validação e um `errorId` (também no log) nos erros inesperados, sem vazar detalhes internos.
 - **Contrato por JSON, sem classes compartilhadas.** Cada serviço tem a sua cópia dos records de evento, e o producer não envia o nome da classe Java nos cabeçalhos.
-- **Mensagens inválidas não travam o consumer.** O `ErrorHandlingDeserializer` registra o erro e descarta a mensagem em vez de repeti-la em loop.
+- **Mensagens inválidas não travam o consumer.** O `ErrorHandlingDeserializer` converte a falha de desserialização em um erro tratável, e a mensagem vai para a dead letter topic em vez de ser repetida em loop.
 - **Flyway no controle do esquema.** O Hibernate roda com `ddl-auto: validate`, então toda mudança de tabela passa por uma migration versionada.
 - **Microserviços por objetivo de aprendizado.** Num produto real deste tamanho, um monolito modular seria uma escolha razoável. Aqui a arquitetura distribuída é intencional, para praticar Kafka, sagas, idempotência e escala independente.
 
+## Retry e dead letter topics
+
+Quando o processamento de uma mensagem falha, o consumer tenta de novo com backoff exponencial (1 s, 2 s, 4 s e 8 s, configurável em `app.kafka.retry.*`). Mensagens que nunca vão funcionar (JSON inválido, `quantity` inválida) não são repetidas e vão direto para a dead letter topic. As que esgotam as tentativas vão para o tópico `<tópico>.DLT` (`orders.created.DLT`, `tickets.reserved.DLT`, `tickets.reservation-failed.DLT`), com o tópico de origem e o erro nos cabeçalhos. As DLTs podem ser inspecionadas no Kafka UI. Como os consumers são idempotentes, reprocessar uma mensagem da DLT, republicando-a no tópico original, é seguro.
+
 ## Limitações conhecidas
 
-- **Gravar no banco e publicar no Kafka são duas operações separadas**, nos dois serviços. Se o processo cair entre as duas, o evento se perde. No `ticket-service` a reentrega da mensagem reenvia a resposta guardada, mas, no `order-service`, a janela continua aberta. A correção planejada é o **outbox pattern**.
+- O outbox do `order-service` entrega **pelo menos uma vez** (um evento pode ser publicado em duplicidade depois de uma queda, o que os consumers idempotentes toleram).
+- Um evento do outbox que falhe de forma permanente (e não por indisponibilidade do Kafka) bloquearia os seguintes. A métrica `outbox.pending` permite perceber o acúmulo, mas ainda não há alerta.
+- O relay do outbox consulta o banco por polling (a cada 500 ms), e não por captura de mudanças (CDC).
 - Sem liberação de estoque quando um pedido é cancelado (compensação da saga).
-- Sem autenticação, gateway nem dead letter topic.
+- Sem autenticação nem gateway.
+- As mensagens que chegam à DLT precisam ser inspecionadas e reprocessadas manualmente, sem alerta nem ferramenta de replay.
 - Os testes de concorrência atuais usam uma única partição, então validam a lógica, mas não a disputa real entre várias threads.
 
 ## Integração contínua
@@ -230,9 +264,9 @@ ticketing-platform/
 - [x] Consumers no `order-service` (`CONFIRMED` e `CANCELLED`) e teste do fluxo completo
 - [x] Containerização dos serviços com Docker Compose
 - [x] Idempotência no `ticket-service` (`messageId`) e no `order-service` (só `PENDING` muda de estado)
-- [ ] Retry com backoff e dead letter topic
-- [ ] Outbox pattern
-- [ ] Tratamento padronizado de erros da API
+- [x] Retry com backoff e dead letter topic
+- [x] Outbox pattern no `order-service`
+- [x] Tratamento padronizado de erros da API (RFC 9457)
 - [ ] Pagamento e compensação da saga (liberação de estoque)
 - [ ] Observabilidade (Prometheus e Grafana)
 - [ ] Testes de carga (Gatling ou k6) e otimização do gargalo de estoque

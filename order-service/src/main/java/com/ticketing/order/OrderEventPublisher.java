@@ -1,38 +1,33 @@
 package com.ticketing.order;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
+import tools.jackson.databind.json.JsonMapper;
 
+/**
+ * Registra os eventos do pedido no outbox. Não fala com o Kafka: quem publica é o OutboxRelay.
+ * Deve ser chamado dentro da mesma transação que grava o pedido, para os dois serem gravados
+ * juntos ou nenhum dos dois.
+ */
 @Component
 public class OrderEventPublisher {
 
     public static final String ORDERS_CREATED_TOPIC = "orders.created";
 
-    private static final Logger log = LoggerFactory.getLogger(OrderEventPublisher.class);
+    private final OutboxEventRepository outbox;
+    private final JsonMapper jsonMapper;
 
-    private final KafkaTemplate<String, OrderCreated> kafkaTemplate;
-
-    public OrderEventPublisher(KafkaTemplate<String, OrderCreated> kafkaTemplate) {
-        this.kafkaTemplate = kafkaTemplate;
+    public OrderEventPublisher(OutboxEventRepository outbox, JsonMapper jsonMapper) {
+        this.outbox = outbox;
+        this.jsonMapper = jsonMapper;
     }
 
     public void publishOrderCreated(Order order) {
         OrderCreated event = OrderCreated.from(order);
+        // O messageId e o occurredAt são definidos aqui e ficam no payload, então toda
+        // republicação do mesmo evento leva o mesmo messageId (base da idempotência no consumer).
+        String payload = jsonMapper.writeValueAsString(event);
 
-        // A chave é o showId: todos os pedidos do mesmo show vão para a mesma
-        // partição e são processados em ordem pelo mesmo consumer.
-        kafkaTemplate.send(ORDERS_CREATED_TOPIC, event.showId().toString(), event)
-                .whenComplete((result, ex) -> {
-                    if (ex != null) {
-                        log.error("Falha ao publicar OrderCreated orderId={}", event.orderId(), ex);
-                    } else {
-                        log.info("OrderCreated publicado orderId={} partition={} offset={}",
-                                event.orderId(),
-                                result.getRecordMetadata().partition(),
-                                result.getRecordMetadata().offset());
-                    }
-                });
+        // A chave é o showId: todos os pedidos do mesmo show vão para a mesma partição
+        outbox.save(new OutboxEvent(order.getId(), ORDERS_CREATED_TOPIC, event.showId().toString(), payload));
     }
 }

@@ -18,9 +18,10 @@ import java.util.UUID;
 @RequestMapping("/shows")
 public class ShowController {
 
+    // As mensagens são fixas (e não dependem do idioma da JVM) para a resposta de erro ser estável
     public record CreateShowRequest(
-            @NotBlank String name,
-            @Min(1) int capacity) {
+            @NotBlank(message = "é obrigatório") String name,
+            @Min(value = 1, message = "deve ser no mínimo 1") int capacity) {
     }
 
     public record ShowResponse(UUID id, String name, int capacity, int available) {
@@ -46,8 +47,7 @@ public class ShowController {
 
     @GetMapping("/{id}")
     public ResponseEntity<ShowResponse> get(@PathVariable UUID id) {
-        return repository.findById(id)
-                .map(show -> ResponseEntity.ok(ShowResponse.from(show)))
-                .orElseGet(() -> ResponseEntity.notFound().build());
+        Show show = repository.findById(id).orElseThrow(() -> new ShowNotFoundException(id));
+        return ResponseEntity.ok(ShowResponse.from(show));
     }
 }

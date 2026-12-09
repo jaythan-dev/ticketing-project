@@ -39,6 +39,12 @@ public class ReservationService {
      */
     @Transactional
     public Result reserve(UUID messageId, UUID showId, int quantity) {
+        // Quantidade inválida é erro do produtor da mensagem: não adianta tentar de novo.
+        // Sem esta checagem, uma quantidade negativa AUMENTARIA o estoque.
+        if (quantity <= 0) {
+            throw new IllegalArgumentException("quantity deve ser positiva, mas veio " + quantity);
+        }
+
         Optional<ProcessedMessage> previous = processedMessageRepository.findById(messageId);
         if (previous.isPresent()) {
             log.info("Mensagem {} já processada ({}); estoque não alterado", messageId, previous.get().getResult());
