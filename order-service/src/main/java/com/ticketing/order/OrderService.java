@@ -21,9 +21,12 @@ public class OrderService {
         this.publisher = publisher;
     }
 
-    // Sem @Transactional de propósito: o save() confirma a transação sozinho e só
-    // depois o evento é publicado. Se a aplicação cair entre as duas etapas, o pedido
-    // fica PENDING para sempre. É esse problema que o outbox pattern vai resolver.
+    /**
+     * O pedido e o evento OrderCreated (no outbox) são gravados na mesma transação: ou os dois
+     * existem, ou nenhum. A publicação no Kafka é feita depois pelo OutboxRelay, então um Kafka
+     * fora do ar não impede o pedido de ser aceito e nenhum evento se perde.
+     */
+    @Transactional
     public Order createOrder(UUID userId, UUID showId, int quantity) {
         Order order = repository.save(new Order(userId, showId, quantity));
         publisher.publishOrderCreated(order);

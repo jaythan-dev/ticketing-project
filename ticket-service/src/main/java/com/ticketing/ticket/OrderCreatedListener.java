@@ -21,8 +21,8 @@ public class OrderCreatedListener {
     @KafkaListener(topics = "orders.created")
     public void onOrderCreated(OrderCreated event) {
         if (event.messageId() == null) {
-            log.error("OrderCreated sem messageId, descartado orderId={}", event.orderId());
-            return;
+            // Violação do contrato: não melhora com nova tentativa, então vai direto para a DLT
+            throw new IllegalArgumentException("OrderCreated sem messageId: orderId=" + event.orderId());
         }
 
         log.info("OrderCreated recebido messageId={} orderId={} showId={} quantity={}",

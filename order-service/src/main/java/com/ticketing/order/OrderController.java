@@ -20,10 +20,12 @@ import java.util.UUID;
 @RequestMapping("/orders")
 public class OrderController {
 
+    // As mensagens são fixas (e não dependem do idioma da JVM) para a resposta de erro ser estável
     public record CreateOrderRequest(
-            @NotNull UUID userId,
-            @NotNull UUID showId,
-            @Min(1) @Max(10) int quantity) {
+            @NotNull(message = "é obrigatório") UUID userId,
+            @NotNull(message = "é obrigatório") UUID showId,
+            @Min(value = 1, message = "deve ser no mínimo 1")
+            @Max(value = 10, message = "deve ser no máximo 10") int quantity) {
     }
 
     public record OrderResponse(
@@ -64,8 +66,7 @@ public class OrderController {
 
     @GetMapping("/{id}")
     public ResponseEntity<OrderResponse> get(@PathVariable UUID id) {
-        return service.findById(id)
-                .map(order -> ResponseEntity.ok(OrderResponse.from(order)))
-                .orElseGet(() -> ResponseEntity.notFound().build());
+        Order order = service.findById(id).orElseThrow(() -> new OrderNotFoundException(id));
+        return ResponseEntity.ok(OrderResponse.from(order));
     }
 }
