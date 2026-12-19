@@ -29,7 +29,7 @@ public class OrderCreatedListener {
                 event.messageId(), event.orderId(), event.showId(), event.quantity());
 
         ReservationService.Result result =
-                reservationService.reserve(event.messageId(), event.showId(), event.quantity());
+                reservationService.reserve(event.messageId(), event.orderId(), event.showId(), event.quantity());
 
         // Numa entrega repetida a resposta é publicada de novo, com o mesmo resultado da primeira.
         // Isso é inofensivo para o order-service (só um pedido PENDING muda de estado) e cobre a

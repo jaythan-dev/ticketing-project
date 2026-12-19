@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [order-service, ticket-service]
+        service: [order-service, ticket-service, payment-service]
 
     defaults:
       run:
@@ -44,6 +44,17 @@ jobs:
       # guardado o mvnw sem o bit de executável
       - name: Permissão do Maven Wrapper
         run: chmod +x mvnw
+
+      # Na primeira execução, o wrapper baixa a distribuição do Maven (via wget). Uma falha de rede
+      # passageira nesse download derrubava o job inteiro, então ele é tentado até 3 vezes antes do build.
+      - name: Baixar o Maven do wrapper (com retry)
+        run: |
+          for attempt in 1 2 3; do
+            ./mvnw -B -ntp -v && exit 0
+            echo "Tentativa $attempt falhou; aguardando antes de tentar de novo"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
       # O runner já tem Docker, então o Testcontainers sobe Postgres e Kafka reais
       - name: Build e testes

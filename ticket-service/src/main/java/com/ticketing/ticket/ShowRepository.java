@@ -23,4 +23,17 @@ public interface ShowRepository extends JpaRepository<Show, UUID> {
                and s.available >= :quantity
             """)
     int reserve(@Param("id") UUID id, @Param("quantity") int quantity);
+
+    /**
+     * Devolve ingressos ao estoque (compensação), sem nunca passar da capacidade do show.
+     * Retorna 1 se devolveu e 0 se o show não existe ou a devolução ultrapassaria a capacidade.
+     */
+    @Modifying
+    @Query("""
+            update Show s
+               set s.available = s.available + :quantity
+             where s.id = :id
+               and s.available + :quantity <= s.capacity
+            """)
+    int release(@Param("id") UUID id, @Param("quantity") int quantity);
 }
