@@ -9,10 +9,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
-import java.util.Map;
-import java.util.Properties;
-import java.util.UUID;
+import java.util.*;
 
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -50,8 +47,10 @@ import tools.jackson.databind.json.JsonMapper;
 @Testcontainers
 class OrderIntegrationTest {
 
-    private static final String TICKETS_RESERVED = "tickets.reserved";
+    private static final String PAYMENTS_APPROVED = "payments.approved";
+    private static final String PAYMENTS_DECLINED = "payments.declined";
     private static final String TICKETS_FAILED = "tickets.reservation-failed";
+    private static final String TICKETS_EXPIRED = "tickets.reservation-expired";
 
     @Container
     @ServiceConnection
@@ -89,9 +88,11 @@ class OrderIntegrationTest {
                 Map.<String, Object>of("bootstrap.servers", kafka.getBootstrapServers()))) {
             admin.createTopics(List.of(
                     new NewTopic(OrderEventPublisher.ORDERS_CREATED_TOPIC, 1, (short) 1),
-                    new NewTopic(TICKETS_RESERVED, 1, (short) 1),
+                    new NewTopic(PAYMENTS_APPROVED, 1, (short) 1),
+                    new NewTopic(PAYMENTS_DECLINED, 1, (short) 1),
                     new NewTopic(TICKETS_FAILED, 1, (short) 1),
-                    new NewTopic(TICKETS_RESERVED + ".DLT", 1, (short) 1))).all().get();
+                    new NewTopic(TICKETS_EXPIRED, 1, (short) 1),
+                    new NewTopic(PAYMENTS_APPROVED + ".DLT", 1, (short) 1))).all().get();
         }
 
         Properties props = new Properties();
@@ -166,9 +167,13 @@ class OrderIntegrationTest {
 
         assertThat(response.statusCode()).isEqualTo(400);
         assertProblemJson(response);
+
         Map<?, ?> problem = json.readValue(response.body(), Map.class);
         List<?> errors = (List<?>) problem.get("errors");
-        assertThat(errors.stream().map(e -> (String) ((Map<?, ?>) e).get("field")).toList())
+
+        assertThat(errors.stream()
+                .map(e -> (String) ((Map<?, ?>) e).get("field"))
+                .toList())
                 .containsExactlyInAnyOrder("userId", "showId");
     }
 
@@ -206,15 +211,24 @@ class OrderIntegrationTest {
         assertThat((String) problem.get("detail")).contains(id.toString());
     }
 
-    // ------------------------------------------------------- respostas do ticket-service
+    // ------------------------------------------ resultados da saga (pagamento e estoque)
 
     @Test
-    void ticketsReserved_confirmsPendingOrder() throws Exception {
+    void paymentApproved_confirmsPendingOrder() throws Exception {
         UUID orderId = createOrder();
 
-        sendReserved(orderId);
+        sendPaymentApproved(orderId);
 
         awaitStatus(orderId, OrderStatus.CONFIRMED);
+    }
+
+    @Test
+    void paymentDeclined_cancelsPendingOrder() throws Exception {
+        UUID orderId = createOrder();
+
+        sendPaymentDeclined(orderId);
+
+        awaitStatus(orderId, OrderStatus.CANCELLED);
     }
 
     @Test
@@ -227,18 +241,45 @@ class OrderIntegrationTest {
     }
 
     @Test
+    void reservationExpired_cancelsPendingOrder() throws Exception {
+        UUID orderId = createOrder();
+
+        sendReservationExpired(orderId);
+
+        awaitStatus(orderId, OrderStatus.CANCELLED);
+    }
+
+    @Test
+    void reservationExpired_forAConfirmedOrder_isIgnored() throws Exception {
+        UUID confirmed = createOrder();
+        sendPaymentApproved(confirmed);
+        awaitStatus(confirmed, OrderStatus.CONFIRMED);
+
+        // Aviso de expiração para um pedido já confirmado
+        sendReservationExpired(confirmed);
+
+        // O tópico tem uma partição, então, quando este pedido for cancelado, o aviso anterior
+        // já foi processado
+        UUID sentinel = createOrder();
+        sendReservationExpired(sentinel);
+        awaitStatus(sentinel, OrderStatus.CANCELLED);
+
+        assertThat(statusOf(confirmed)).isEqualTo(OrderStatus.CONFIRMED);
+    }
+
+    @Test
     void replyForAnAlreadyFinalOrder_isIgnored() throws Exception {
         UUID confirmed = createOrder();
-        sendReserved(confirmed);
+        sendPaymentApproved(confirmed);
         awaitStatus(confirmed, OrderStatus.CONFIRMED);
 
         // Resposta contraditória para um pedido já confirmado
-        sendFailed(confirmed);
+        sendPaymentDeclined(confirmed);
 
         // O tópico tem uma partição, então, quando este pedido for cancelado, a mensagem
         // contraditória anterior já foi processada
         UUID sentinel = createOrder();
-        sendFailed(sentinel);
+        sendPaymentDeclined(sentinel);
         awaitStatus(sentinel, OrderStatus.CANCELLED);
 
         assertThat(statusOf(confirmed)).isEqualTo(OrderStatus.CONFIRMED);
@@ -246,10 +287,10 @@ class OrderIntegrationTest {
 
     @Test
     void replyForUnknownOrder_doesNotStopTheConsumer() throws Exception {
-        sendFailed(UUID.randomUUID());
+        sendPaymentDeclined(UUID.randomUUID());
 
         UUID orderId = createOrder();
-        sendFailed(orderId);
+        sendPaymentDeclined(orderId);
 
         awaitStatus(orderId, OrderStatus.CANCELLED);
     }
@@ -258,14 +299,14 @@ class OrderIntegrationTest {
     void invalidReplyMessage_goesToDeadLetterTopic_andConsumerKeepsWorking() throws Exception {
         String garbage = "payload-invalido-" + UUID.randomUUID();
 
-        producer.send(new ProducerRecord<>(TICKETS_RESERVED, "chave", garbage)).get();
+        producer.send(new ProducerRecord<>(PAYMENTS_APPROVED, "chave", garbage)).get();
 
-        ConsumerRecord<String, String> dead = awaitDeadLetter(TICKETS_RESERVED + ".DLT", garbage);
+        ConsumerRecord<String, String> dead = awaitDeadLetter(PAYMENTS_APPROVED + ".DLT", garbage);
         assertThat(dead.value()).isEqualTo(garbage);
 
         // O consumer continua funcionando depois da mensagem inválida
         UUID orderId = createOrder();
-        sendReserved(orderId);
+        sendPaymentApproved(orderId);
         awaitStatus(orderId, OrderStatus.CONFIRMED);
     }
 
@@ -358,8 +399,11 @@ class OrderIntegrationTest {
     }
 
     private static void assertProblemJson(HttpResponse<String> response) {
-        assertThat(response.headers().firstValue("Content-Type"))
-                .hasValueSatisfying(value -> assertThat(value).contains("application/problem+json"));
+        Optional<String> contentType = response.headers().firstValue("Content-Type");
+
+        assertThat(contentType)
+                .hasValueSatisfying(value ->
+                        assertThat(value).contains("application/problem+json"));
     }
 
     /** Espera, por até 30 s, todos os eventos do pedido estarem marcados como publicados. */
@@ -402,11 +446,25 @@ class OrderIntegrationTest {
         return UUID.fromString((String) body.get("orderId"));
     }
 
-    private void sendReserved(UUID orderId) throws Exception {
+    private void sendPaymentApproved(UUID orderId) throws Exception {
         String value = """
                 {"messageId":"%s","occurredAt":"%s","orderId":"%s","showId":"%s","quantity":1}
                 """.formatted(UUID.randomUUID(), Instant.now(), orderId, UUID.randomUUID());
-        producer.send(new ProducerRecord<>(TICKETS_RESERVED, orderId.toString(), value)).get();
+        producer.send(new ProducerRecord<>(PAYMENTS_APPROVED, orderId.toString(), value)).get();
+    }
+
+    private void sendPaymentDeclined(UUID orderId) throws Exception {
+        String value = """
+                {"messageId":"%s","occurredAt":"%s","orderId":"%s","showId":"%s","quantity":1,"reason":"LIMIT_EXCEEDED"}
+                """.formatted(UUID.randomUUID(), Instant.now(), orderId, UUID.randomUUID());
+        producer.send(new ProducerRecord<>(PAYMENTS_DECLINED, orderId.toString(), value)).get();
+    }
+
+    private void sendReservationExpired(UUID orderId) throws Exception {
+        String value = """
+                {"messageId":"%s","occurredAt":"%s","orderId":"%s","showId":"%s","quantity":1}
+                """.formatted(UUID.randomUUID(), Instant.now(), orderId, UUID.randomUUID());
+        producer.send(new ProducerRecord<>(TICKETS_EXPIRED, orderId.toString(), value)).get();
     }
 
     private void sendFailed(UUID orderId) throws Exception {

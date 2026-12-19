@@ -38,3 +38,22 @@ spring:
       properties:
         enable.idempotence: true
         spring.json.add.type.headers: false
+
+# Retry com backoff exponencial dos consumers (1 s, 2 s, 4 s, 8 s, no padrão).
+# Esgotadas as tentativas, a mensagem vai para o tópico <tópico>.DLT.
+app:
+  kafka:
+    retry:
+      max-retries: 4
+      initial-interval: 1000
+      multiplier: 2.0
+      max-interval: 10000
+  reservation:
+    ttl-seconds: 600               # tempo para o pagamento responder antes de a reserva expirar
+    expiry-check-interval: 30000   # ms entre as verificações de reservas expiradas
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics   # métricas em /actuator/metrics (ex.: reservations.late.payment)

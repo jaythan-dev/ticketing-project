@@ -1,0 +1,57 @@
+server:
+  port: 8083
+
+spring:
+  application:
+    name: payment-service
+
+  datasource:
+    url: jdbc:postgresql://localhost:5435/paymentsdb
+    username: payments
+    password: payments
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # o esquema vem do Flyway; o Hibernate só confere
+
+  kafka:
+    bootstrap-servers: localhost:9092
+
+    consumer:
+      group-id: payment-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # O ErrorHandlingDeserializer converte uma falha de desserialização em um erro tratável:
+      # a mensagem vai para a dead letter topic em vez de travar o consumer em loop.
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        # O producer não envia cabeçalho com o nome da classe, então o tipo é fixo aqui.
+        spring.json.use.type.headers: false
+        spring.json.value.default.type: com.ticketing.payment.TicketsReserved
+
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+      properties:
+        enable.idempotence: true
+        spring.json.add.type.headers: false
+
+app:
+  kafka:
+    retry:
+      max-retries: 4
+      initial-interval: 1000
+      multiplier: 2.0
+      max-interval: 10000
+  payment:
+    # Simulação do gateway: pedidos com mais ingressos do que este limite são recusados
+    max-quantity: 4
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -11,14 +12,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Properties;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -55,7 +49,9 @@ import tools.jackson.databind.json.JsonMapper;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         // Backoff curto para os testes de retry não demorarem (50 ms, 100 ms, 200 ms, 200 ms)
         "app.kafka.retry.initial-interval=50",
-        "app.kafka.retry.max-interval=200"
+        "app.kafka.retry.max-interval=200",
+        // O job de expiração não roda sozinho durante os testes: eles o chamam direto, para o resultado ser previsível
+        "app.reservation.expiry-check-interval=3600000"
 })
 @Testcontainers
 class TicketIntegrationTest {
@@ -64,6 +60,9 @@ class TicketIntegrationTest {
     private static final String ORDERS_CREATED_DLT = "orders.created.DLT";
     private static final String TICKETS_RESERVED = "tickets.reserved";
     private static final String TICKETS_FAILED = "tickets.reservation-failed";
+    private static final String PAYMENTS_DECLINED = "payments.declined";
+    private static final String PAYMENTS_APPROVED = "payments.approved";
+    private static final String TICKETS_EXPIRED = "tickets.reservation-expired";
 
     @Container
     @ServiceConnection
@@ -77,6 +76,15 @@ class TicketIntegrationTest {
 
     @Autowired
     ShowRepository showRepository;
+
+    @Autowired
+    ReservationRepository reservationRepository;
+
+    @Autowired
+    ReservationExpirer reservationExpirer;
+
+    @Autowired
+    MeterRegistry meterRegistry;
 
     @Autowired
     Environment environment;
@@ -101,7 +109,10 @@ class TicketIntegrationTest {
                     new NewTopic(ORDERS_CREATED, 1, (short) 1),
                     new NewTopic(ORDERS_CREATED_DLT, 1, (short) 1),
                     new NewTopic(TICKETS_RESERVED, 1, (short) 1),
-                    new NewTopic(TICKETS_FAILED, 1, (short) 1))).all().get();
+                    new NewTopic(TICKETS_FAILED, 1, (short) 1),
+                    new NewTopic(PAYMENTS_DECLINED, 1, (short) 1),
+                    new NewTopic(PAYMENTS_APPROVED, 1, (short) 1),
+                    new NewTopic(TICKETS_EXPIRED, 1, (short) 1))).all().get();
         }
 
         Properties props = new Properties();
@@ -270,6 +281,186 @@ class TicketIntegrationTest {
         assertThat(availableOf(show)).isEqualTo(10);
     }
 
+    // ------------------------------------------------- compensação (pagamento recusado)
+
+    @Test
+    void paymentDeclined_releasesTheReservedTickets() throws Exception {
+        Show show = showRepository.save(new Show("Show I", 10));
+        UUID orderId = UUID.randomUUID();
+
+        sendOrderCreated(orderId, show.getId(), 3);
+        assertThat(awaitReplies(Set.of(orderId)).get(orderId).topic()).isEqualTo(TICKETS_RESERVED);
+        assertThat(availableOf(show)).isEqualTo(7);
+
+        // O pagamento é recusado: os 3 ingressos voltam ao estoque
+        sendPaymentDeclined(orderId, show.getId(), 3);
+
+        awaitAvailable(show, 10);
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getStatus())
+                .isEqualTo(ReservationStatus.RELEASED);
+    }
+
+    @Test
+    void paymentDeclinedTwice_releasesOnlyOnce() throws Exception {
+        Show show = showRepository.save(new Show("Show J", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 3);
+        awaitReplies(Set.of(orderId));
+        assertThat(availableOf(show)).isEqualTo(7);
+
+        // A mesma recusa entregue duas vezes
+        sendPaymentDeclined(orderId, show.getId(), 3);
+        sendPaymentDeclined(orderId, show.getId(), 3);
+
+        // O tópico tem uma partição: quando a reserva sentinela for devolvida, as duas mensagens
+        // anteriores já foram processadas
+        Show other = showRepository.save(new Show("Show K", 5));
+        UUID sentinel = UUID.randomUUID();
+        sendOrderCreated(sentinel, other.getId(), 1);
+        awaitReplies(Set.of(sentinel));
+        sendPaymentDeclined(sentinel, other.getId(), 1);
+        awaitAvailable(other, 5);
+
+        // Devolveu uma vez só: 10 (e não 13, que passaria da capacidade)
+        assertThat(availableOf(show)).isEqualTo(10);
+    }
+
+    @Test
+    void paymentDeclinedForAnOrderWithoutReservation_isIgnored_andConsumerKeepsWorking() throws Exception {
+        sendPaymentDeclined(UUID.randomUUID(), UUID.randomUUID(), 2);
+
+        // O consumer continua funcionando: uma devolução real, depois, é processada
+        Show show = showRepository.save(new Show("Show L", 4));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 2);
+        awaitReplies(Set.of(orderId));
+        sendPaymentDeclined(orderId, show.getId(), 2);
+
+        awaitAvailable(show, 4);
+    }
+
+    // ----------------------------------------------------- expiração de reservas
+
+    @Test
+    void reservationWithoutPayment_expires_returnsTicketsAndNotifiesTheOrder() throws Exception {
+        Show show = showRepository.save(new Show("Show M", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 3);
+        awaitReplies(Set.of(orderId));
+        assertThat(availableOf(show)).isEqualTo(7);
+
+        // O pagamento nunca responde: passado o prazo, a reserva expira
+        reservationExpirer.expireDueAt(afterTtl());
+
+        assertThat(availableOf(show)).isEqualTo(10);
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getStatus())
+                .isEqualTo(ReservationStatus.EXPIRED);
+
+        // E o order-service é avisado, para cancelar o pedido
+        Map<?, ?> message = awaitMessageFor(TICKETS_EXPIRED, orderId);
+        assertThat(message.get("orderId")).isEqualTo(orderId.toString());
+        assertThat(message.get("quantity")).isEqualTo(3);
+    }
+
+    @Test
+    void reservationBeforeTheDeadline_doesNotExpire() throws Exception {
+        Show show = showRepository.save(new Show("Show N", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 3);
+        awaitReplies(Set.of(orderId));
+
+        // Dentro do prazo (10 minutos), a reserva continua valendo
+        reservationExpirer.expireDueAt(Instant.now());
+
+        assertThat(availableOf(show)).isEqualTo(7);
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getStatus())
+                .isEqualTo(ReservationStatus.RESERVED);
+    }
+
+    @Test
+    void confirmedReservation_neverExpires() throws Exception {
+        Show show = showRepository.save(new Show("Show O", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 3);
+        awaitReplies(Set.of(orderId));
+
+        // O pagamento é aprovado: a reserva é confirmada
+        sendPaymentApproved(orderId, show.getId(), 3);
+        awaitReservationStatus(orderId, ReservationStatus.CONFIRMED);
+
+        // Mesmo passado o prazo, uma reserva confirmada não expira nem devolve ingressos
+        reservationExpirer.expireDueAt(afterTtl());
+
+        assertThat(availableOf(show)).isEqualTo(7);
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getStatus())
+                .isEqualTo(ReservationStatus.CONFIRMED);
+    }
+
+    @Test
+    void releasedReservation_isNotExpiredAgain() throws Exception {
+        Show show = showRepository.save(new Show("Show P", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 3);
+        awaitReplies(Set.of(orderId));
+        sendPaymentDeclined(orderId, show.getId(), 3);
+        awaitAvailable(show, 10);
+
+        // Os ingressos já voltaram pela recusa do pagamento: expirar não pode devolvê-los de novo
+        reservationExpirer.expireDueAt(afterTtl());
+
+        assertThat(availableOf(show)).isEqualTo(10);
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getStatus())
+                .isEqualTo(ReservationStatus.RELEASED);
+    }
+
+    @Test
+    void paymentApprovedAfterTheExpiration_isDetectedAsLatePayment() throws Exception {
+        Show show = showRepository.save(new Show("Show Q", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 2);
+        awaitReplies(Set.of(orderId));
+        reservationExpirer.expireDueAt(afterTtl());
+        assertThat(availableOf(show)).isEqualTo(10);
+
+        double before = meterRegistry.counter("reservations.late.payment").count();
+
+        // O pagamento é aprovado só depois de a reserva ter expirado
+        sendPaymentApproved(orderId, show.getId(), 2);
+
+        awaitCounterAbove("reservations.late.payment", before);
+        // A reserva segue expirada e o estoque não foi mexido (o estorno é um passo futuro)
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getStatus())
+                .isEqualTo(ReservationStatus.EXPIRED);
+        assertThat(availableOf(show)).isEqualTo(10);
+    }
+
+    @Test
+    void expiryNotification_isRetriedUntilItIsPublished() throws Exception {
+        Show show = showRepository.save(new Show("Show R", 10));
+        UUID orderId = UUID.randomUUID();
+        sendOrderCreated(orderId, show.getId(), 2);
+        awaitReplies(Set.of(orderId));
+
+        // A primeira tentativa de avisar o order-service falha; as seguintes funcionam
+        doThrow(new IllegalStateException("falha simulada"))
+                .doCallRealMethod()
+                .when(publisher).publishReservationExpiredAndWait(any(TicketsReservationExpired.class));
+
+        Instant afterDeadline = afterTtl();
+        reservationExpirer.expireDueAt(afterDeadline);
+
+        // Os ingressos já voltaram, mas o aviso ficou pendente
+        assertThat(availableOf(show)).isEqualTo(10);
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getExpiryNotifiedAt()).isNull();
+
+        // No ciclo seguinte o aviso é enviado
+        reservationExpirer.expireDueAt(afterDeadline);
+
+        Map<?, ?> message = awaitMessageFor(TICKETS_EXPIRED, orderId);
+        assertThat(message.get("orderId")).isEqualTo(orderId.toString());
+        assertThat(reservationRepository.findById(orderId).orElseThrow().getExpiryNotifiedAt()).isNotNull();
+    }
+
     // ------------------------------------------------------ API de shows e erros (RFC 9457)
 
     @Test
@@ -294,10 +485,16 @@ class TicketIntegrationTest {
 
         assertThat(response.statusCode()).isEqualTo(400);
         assertProblemJson(response);
+
         Map<?, ?> problem = json.readValue(response.body(), Map.class);
+
         assertThat(problem.get("title")).isEqualTo("Requisição inválida");
+
         List<?> errors = (List<?>) problem.get("errors");
-        assertThat(errors.stream().map(e -> (String) ((Map<?, ?>) e).get("field")).toList())
+
+        assertThat(errors.stream()
+                .map(e -> (String) ((Map<?, ?>) e).get("field"))
+                .toList())
                 .containsExactlyInAnyOrder("name", "capacity");
     }
 
@@ -341,11 +538,91 @@ class TicketIntegrationTest {
     }
 
     private static void assertProblemJson(HttpResponse<String> response) {
-        assertThat(response.headers().firstValue("Content-Type"))
-                .hasValueSatisfying(value -> assertThat(value).contains("application/problem+json"));
+        Optional<String> contentType = response.headers().firstValue("Content-Type");
+
+        assertThat(contentType.isPresent()).isTrue();
+        assertThat(contentType.orElse(""))
+                .contains("application/problem+json");
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /** Um instante bem depois do prazo de qualquer reserva criada agora. */
+    private static Instant afterTtl() {
+        return Instant.now().plus(Duration.ofHours(1));
+    }
+
+    private void sendPaymentApproved(UUID orderId, UUID showId, int quantity) throws Exception {
+        String value = """
+                {"messageId":"%s","occurredAt":"%s","orderId":"%s","showId":"%s","quantity":%d}
+                """.formatted(UUID.randomUUID(), Instant.now(), orderId, showId, quantity);
+        producer.send(new ProducerRecord<>(PAYMENTS_APPROVED, orderId.toString(), value)).get();
+    }
+
+    /** Espera, por até 20 s, a reserva do pedido chegar ao status esperado. */
+    private void awaitReservationStatus(UUID orderId, ReservationStatus expected) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        ReservationStatus current = null;
+        while (System.nanoTime() < deadline) {
+            current = reservationRepository.findById(orderId).map(Reservation::getStatus).orElse(null);
+            if (current == expected) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("A reserva do pedido " + orderId + " deveria estar " + expected + ", mas está " + current);
+    }
+
+    /** Espera, por até 20 s, o contador passar do valor informado. */
+    private void awaitCounterAbove(String name, double before) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (meterRegistry.counter(name).count() > before) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("O contador " + name + " não passou de " + before);
+    }
+
+    /** Lê, por até 30 s, a primeira mensagem do tópico cuja chave é o pedido informado. */
+    private Map<?, ?> awaitMessageFor(String topic, UUID orderId) {
+        try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(consumerProps())) {
+            consumer.subscribe(List.of(topic));
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (System.nanoTime() < deadline) {
+                for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(500))) {
+                    if (orderId.toString().equals(record.key())) {
+                        return json.readValue(record.value(), Map.class);
+                    }
+                }
+            }
+        }
+        throw new AssertionError("Nenhuma mensagem do pedido " + orderId + " chegou ao tópico " + topic);
+    }
+
+
+    private void sendPaymentDeclined(UUID orderId, UUID showId, int quantity) throws Exception {
+        String value = """
+                {"messageId":"%s","occurredAt":"%s","orderId":"%s","showId":"%s","quantity":%d,"reason":"LIMIT_EXCEEDED"}
+                """.formatted(UUID.randomUUID(), Instant.now(), orderId, showId, quantity);
+        producer.send(new ProducerRecord<>(PAYMENTS_DECLINED, orderId.toString(), value)).get();
+    }
+
+    /** Espera, por até 20 s, o estoque do show chegar ao valor esperado. */
+    private void awaitAvailable(Show show, int expected) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        int current = -1;
+        while (System.nanoTime() < deadline) {
+            current = availableOf(show);
+            if (current == expected) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("O estoque deveria ser " + expected + ", mas é " + current);
+    }
+
 
     private int availableOf(Show show) {
         return showRepository.findById(show.getId()).orElseThrow().getAvailable();
