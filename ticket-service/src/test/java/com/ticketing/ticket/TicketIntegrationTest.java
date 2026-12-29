@@ -12,7 +12,14 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.UUID;
 
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -485,17 +492,13 @@ class TicketIntegrationTest {
 
         assertThat(response.statusCode()).isEqualTo(400);
         assertProblemJson(response);
-
         Map<?, ?> problem = json.readValue(response.body(), Map.class);
-
         assertThat(problem.get("title")).isEqualTo("Requisição inválida");
-
         List<?> errors = (List<?>) problem.get("errors");
-
-        assertThat(errors.stream()
-                .map(e -> (String) ((Map<?, ?>) e).get("field"))
-                .toList())
-                .containsExactlyInAnyOrder("name", "capacity");
+        List<String> fields = errors.stream()
+                .map(e -> String.valueOf(((Map<?, ?>) e).get("field")))
+                .toList();
+        assertThat(fields).containsExactlyInAnyOrder("name", "capacity");
     }
 
     @Test
@@ -538,11 +541,11 @@ class TicketIntegrationTest {
     }
 
     private static void assertProblemJson(HttpResponse<String> response) {
-        Optional<String> contentType = response.headers().firstValue("Content-Type");
+        String contentType = response.headers()
+                .firstValue("Content-Type")
+                .orElseThrow(() -> new AssertionError("Missing Content-Type header"));
 
-        assertThat(contentType.isPresent()).isTrue();
-        assertThat(contentType.orElse(""))
-                .contains("application/problem+json");
+        assertThat(contentType).contains("application/problem+json");
     }
 
     // ---------------------------------------------------------------- helpers
