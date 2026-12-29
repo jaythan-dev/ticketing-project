@@ -167,14 +167,12 @@ class OrderIntegrationTest {
 
         assertThat(response.statusCode()).isEqualTo(400);
         assertProblemJson(response);
-
         Map<?, ?> problem = json.readValue(response.body(), Map.class);
         List<?> errors = (List<?>) problem.get("errors");
-
-        assertThat(errors.stream()
-                .map(e -> (String) ((Map<?, ?>) e).get("field"))
-                .toList())
-                .containsExactlyInAnyOrder("userId", "showId");
+        List<String> fields = errors.stream()
+                .map(e -> String.valueOf(((Map<?, ?>) e).get("field")))
+                .toList();
+        assertThat(fields).containsExactlyInAnyOrder("userId", "showId");
     }
 
     @Test
@@ -399,11 +397,9 @@ class OrderIntegrationTest {
     }
 
     private static void assertProblemJson(HttpResponse<String> response) {
-        Optional<String> contentType = response.headers().firstValue("Content-Type");
-
-        assertThat(contentType)
-                .hasValueSatisfying(value ->
-                        assertThat(value).contains("application/problem+json"));
+        org.assertj.core.api.AssertionsForClassTypes.assertThat(
+                response.headers().firstValue("Content-Type").orElse("")
+        ).contains("application/problem+json");
     }
 
     /** Espera, por até 30 s, todos os eventos do pedido estarem marcados como publicados. */

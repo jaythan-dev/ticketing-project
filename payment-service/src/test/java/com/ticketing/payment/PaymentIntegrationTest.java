@@ -244,9 +244,9 @@ class PaymentIntegrationTest {
     private static void assertProblemJson(HttpResponse<String> response) {
         String contentType = response.headers()
                 .firstValue("Content-Type")
-                .orElse("");
+                .orElseThrow(() -> new AssertionError("Missing Content-Type header"));
 
-        assertThat(contentType)
+        org.assertj.core.api.Assertions.assertThat(contentType)
                 .contains("application/problem+json");
     }
 
